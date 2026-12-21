@@ -114,13 +114,3 @@ export async function buildAvatarContext(
         update + reaction,
     ].join("\n");
 }
-
-export function parseAvatarRecommendation(raw: string): { accepted: boolean; reply: string } {
-    const text = raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1");
-    const decision: unknown = JSON.parse(text);
-    if (!decision || typeof decision !== "object" || !("accepted" in decision) || typeof decision.accepted !== "boolean"
-        || !("reply" in decision) || typeof decision.reply !== "string" || !decision.reply.trim()) {
-        throw new Error("角色的头像选择无法读取，请重试");
-    }
-    return { accepted: decision.accepted, reply: decision.reply.trim().slice(0, 600) };
-}

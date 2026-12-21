@@ -14,7 +14,7 @@ import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, Loca
 import { EmojiPanel, StickerPanel } from "./emoji-panel";
 import { StickerSearchSuggest } from "./sticker-search-suggest";
 import { StateValuesPanel } from "./state-values-panel";
-import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError, canRecommendChatAvatar, generateAvatarRecommendation } from "@/lib/chat-engine";
+import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError, canRecommendChatAvatar, rememberAvatarRecommendation, applyAvatarRecommendation } from "@/lib/chat-engine";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "@/lib/chat-status-region";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
@@ -313,7 +313,6 @@ type ManagedGenerationOptions = {
     history: ChatMessage[];
     errorPrefix?: string;
     onDecline?: () => void | Promise<void>;
-    avatarRecommendation?: string;
 };
 
 const activeGenerationRuns = new Map<string, ActiveGenerationRun>();
@@ -1601,9 +1600,12 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
         const preset = loadPresets().find(item => item.id === slot.presetId) || null;
         const withThoughtCompat = (tag: string): string[] => (tag === "thinking" ? ["thinking", "thought", "think"] : [tag]);
         return {
-            online: preset?.online_thinking_enabled === true
-                ? withThoughtCompat(preset.online_thinking_tag?.trim() || "thinking")
-                : [],
+            online: [
+                "avatar_accept",
+                ...(preset?.online_thinking_enabled === true
+                    ? withThoughtCompat(preset.online_thinking_tag?.trim() || "thinking")
+                    : []),
+            ],
             offlineThinking: preset?.offline_thinking_enabled === true
                 ? withThoughtCompat(preset.thinking_tag?.trim() || "thinking")
                 : [],
@@ -2828,7 +2830,12 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
     ): Promise<{ hasVisible: boolean; stateValues: StateValue[]; triggerCall?: "voice" | "video"; hasDecline?: boolean }> => {
         throwIfGenerationStopped(options);
         const responseBatchId = options?.responseBatchId || createResponseBatchId();
-        const rawResponseText = options?.rawResponseText ?? aiResponseText;
+        const recommendation = applyAvatarRecommendation(session, aiResponseText);
+        if (recommendation.character) setCharacter(recommendation.character);
+        aiResponseText = recommendation.text;
+        const rawResponseText = options?.rawResponseText
+            ? stripXmlTagBlocks(options.rawResponseText, ["avatar_accept"])
+            : aiResponseText;
         const previousState = session.isGroup
             ? getLatestStateValues(session.id)
             : getLatestCharacterStateValues(session.contactId);
@@ -3220,7 +3227,6 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
         history,
         errorPrefix = "发送失败",
         onDecline,
-        avatarRecommendation,
     }: ManagedGenerationOptions) => {
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
@@ -3241,16 +3247,6 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
         setGenerationLock(session.id);
 
         try {
-            if (avatarRecommendation) {
-                const decision = await generateAvatarRecommendation(session, history, avatarRecommendation, generationRun.controller.signal);
-                if (!isCurrentGeneration()) return;
-                if (decision.avatarChanged) {
-                    setCharacter(loadCharacters().find(item => item.id === session.contactId) ?? null);
-                }
-                const reply = pushChatMessage({ sessionId: session.id, role: "assistant", content: decision.reply });
-                setMessages(prev => [...prev, reply]);
-                return;
-            }
             if (session.isGroup) {
                 let roundReasoning: string | undefined;
                 const results = await generateGroupChatCompletion(
@@ -3301,6 +3297,7 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
                     history,
                     {
                         appTags: theaterMode ? ["chat"] : ["chat", "text"],
+                        avatarRecommendations: true,
                         signal: generationRun.controller.signal,
                     },
                     {
@@ -3442,7 +3439,7 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
         return { ...msg, mediaData: updatedData };
     };
 
-    const sendRichMessage = (mediaType: ChatMessage["mediaType"], mediaData: ChatMessage["mediaData"], content: string = "", mediaUrl?: string): boolean => {
+    const sendRichMessage = (mediaType: ChatMessage["mediaType"], mediaData: ChatMessage["mediaData"], content: string = "", mediaUrl?: string, onSent?: (message: ChatMessage) => void): boolean => {
         if (!ensureGroupSpeakPermission()) return false;
         if (isGenerating) {
             showChatToast("请先等待对方回复");
@@ -3476,6 +3473,7 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
             mediaData: walletDebit.mediaData,
             ...(mediaUrl ? { mediaUrl } : {}),
         });
+        onSent?.(newMsg);
         setMessages(prev => [...prev, newMsg]);
         setPendingGenerate(true);
         return true;
@@ -3494,11 +3492,10 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
             showChatToast("请先等待对方回复");
             return;
         }
-        const history = loadChatMessages(session.id);
-        if (!sendRichMessage("image", { label: "推荐头像" }, "", image)) return;
-        setRichModal(null);
-        setPendingGenerate(false);
-        void runManagedGeneration({ history, avatarRecommendation: image, errorPrefix: "头像推荐失败" });
+        const sent = sendRichMessage("image", { label: "推荐头像" }, "", image, message => {
+            rememberAvatarRecommendation(session.id, message.id);
+        });
+        if (sent) setRichModal(null);
     };
 
     const sendSystemInstruction = (content: string): boolean => {
@@ -3798,6 +3795,7 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
 
                 const result = await generateChatCompletion(session, latestMessages, {
                     appTags: theaterMode ? ["chat"] : ["chat", "text"],
+                    avatarRecommendations: true,
                     signal: generationRun.controller.signal,
                 }, {
                     onReasoning: (t) => { pendingReasoning = t; },
