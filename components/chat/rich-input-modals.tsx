@@ -7,11 +7,12 @@ import { isAndroidBrowser } from "./voice-input-platform";
 // ── Photo Input Modal ─────────────────────────────
 
 interface PhotoInputModalProps {
+    title?: string;
     onSend: (description: string, imageDataUrl?: string) => void;
     onClose: () => void;
 }
 
-export function PhotoInputModal({ onSend, onClose }: PhotoInputModalProps) {
+export function PhotoInputModal({ title = "发送照片", onSend, onClose }: PhotoInputModalProps) {
     const [desc, setDesc] = useState("");
     const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
@@ -34,7 +35,7 @@ export function PhotoInputModal({ onSend, onClose }: PhotoInputModalProps) {
                 onClick={e => e.stopPropagation()}
                 className="modal-dialog"
             >
-                <div className="ts-16 font-semibold text-center text-[var(--c-text)]">发送照片</div>
+                <div className="ts-16 font-semibold text-center text-[var(--c-text)]">{title}</div>
                 <div
                     className="w-full rounded-xl flex items-center justify-center ui-placeholder-gradient overflow-hidden cursor-pointer relative"
                     style={{ minHeight: imageDataUrl ? "auto" : "120px" }}

@@ -14,7 +14,7 @@ import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, Loca
 import { EmojiPanel, StickerPanel } from "./emoji-panel";
 import { StickerSearchSuggest } from "./sticker-search-suggest";
 import { StateValuesPanel } from "./state-values-panel";
-import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
+import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError, canRecommendChatAvatar, generateAvatarRecommendation } from "@/lib/chat-engine";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "@/lib/chat-status-region";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
@@ -52,7 +52,7 @@ import { useKeyboardDismissAutoSend } from "@/components/chat/use-keyboard-dismi
 import { cancelBailoutKey } from "@/lib/push-bailout-client";
 import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import type { UserIdentity } from "@/components/settings/user-identity";
-import { AlertCircle, Blocks, Check, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MoreHorizontal, X } from "lucide-react";
+import { AlertCircle, Blocks, Check, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, ImagePlus, Languages, Loader2, MoreHorizontal, X } from "lucide-react";
 import { setDebugChatState } from "@/lib/debug-store";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { setChatActive } from "@/lib/music-action-queue";
@@ -313,6 +313,7 @@ type ManagedGenerationOptions = {
     history: ChatMessage[];
     errorPrefix?: string;
     onDecline?: () => void | Promise<void>;
+    avatarRecommendation?: string;
 };
 
 const activeGenerationRuns = new Map<string, ActiveGenerationRun>();
@@ -456,6 +457,7 @@ function shouldShowTimestamp(currentMsg: string, prevMsg: string | null): boolea
 
 type ChatRoomProps = {
     session: ChatSession;
+    active: boolean;
     onBack: () => void;
     /** 会话在设置页被删除后回调：由外层卸载本聊天室并回到列表 */
     onDeleted?: () => void;
@@ -487,7 +489,7 @@ type PendingMessageJump = {
 };
 
 const TRANSIENT_MESSAGE_PREFIX = "ui-transient-";
-type RichModalKind = "photo" | "text_photo" | "red_packet" | "transfer" | "location" | "transfer_target" | "voice_msg" | "gift" | "system_instruction";
+type RichModalKind = "photo" | "avatar_recommendation" | "text_photo" | "red_packet" | "transfer" | "location" | "transfer_target" | "voice_msg" | "gift" | "system_instruction";
 type ChatTextInputHandle = {
     appendText: (text: string, options?: { focus?: boolean }) => void;
     clear: () => void;
@@ -720,6 +722,11 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     const plusMenuItems = [
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></svg>, label: "照片墙", onClick: () => onOpenRichModal("photo") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><line x1="7" y1="8" x2="17" y2="8" /><line x1="7" y1="12" x2="14" y2="12" /><line x1="7" y1="16" x2="11" y2="16" /></svg>, label: "文字图片", onClick: () => onOpenRichModal("text_photo") },
+        ...(!isGroup ? [{
+            icon: <ImagePlus size={22} strokeWidth={1.5} color="var(--c-text)" />,
+            label: "推荐头像",
+            onClick: () => onOpenRichModal("avatar_recommendation"),
+        }] : []),
         { icon: <AlertCircle size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "系统指令", onClick: () => onOpenRichModal("system_instruction") },
         { icon: <Clapperboard size={22} strokeWidth={1.5} color={theaterMode ? "var(--c-icon-active)" : "var(--c-text)"} />, label: "番外指令模式", active: theaterMode, onClick: onToggleTheaterMode },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" /></svg>, label: "视频通话", onClick: onStartVideoCall },
@@ -1077,7 +1084,7 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     );
 }));
 
-export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
+export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) {
     const [liveCSS, setLiveCSS] = useState(session.customCSS || "");
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [transientMessages, setTransientMessages] = useState<ChatMessage[]>([]);
@@ -1721,7 +1728,17 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     );
 
     useEffect(() => {
-        setUserIdentity(resolveUserIdentity(session.contactId, "chat"));
+        if (!active) return;
+        const refreshProfiles = () => {
+            setCharacter(loadCharacters().find(item => item.id === session.contactId) ?? null);
+            setUserIdentity(resolveUserIdentity(session.contactId, "chat"));
+        };
+        refreshProfiles();
+        window.addEventListener("settings-bindings-updated", refreshProfiles);
+        return () => window.removeEventListener("settings-bindings-updated", refreshProfiles);
+    }, [active, session.contactId]);
+
+    useEffect(() => {
         setTransientMessages([]);
         setOfflineMode(kvGet(CHAT_OFFLINE_MODE_PREFIX + session.id) === "1");
         setOfflineVisibleCount(OFFLINE_INITIAL_LOAD);
@@ -3203,6 +3220,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         history,
         errorPrefix = "发送失败",
         onDecline,
+        avatarRecommendation,
     }: ManagedGenerationOptions) => {
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
@@ -3223,6 +3241,16 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         setGenerationLock(session.id);
 
         try {
+            if (avatarRecommendation) {
+                const decision = await generateAvatarRecommendation(session, history, avatarRecommendation, generationRun.controller.signal);
+                if (!isCurrentGeneration()) return;
+                if (decision.avatarChanged) {
+                    setCharacter(loadCharacters().find(item => item.id === session.contactId) ?? null);
+                }
+                const reply = pushChatMessage({ sessionId: session.id, role: "assistant", content: decision.reply });
+                setMessages(prev => [...prev, reply]);
+                return;
+            }
             if (session.isGroup) {
                 let roundReasoning: string | undefined;
                 const results = await generateGroupChatCompletion(
@@ -3451,6 +3479,26 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         setMessages(prev => [...prev, newMsg]);
         setPendingGenerate(true);
         return true;
+    };
+
+    const recommendAvatar = (image: string) => {
+        if (session.isGroup || session.isBlacklisted) {
+            showChatToast("请在可聊天的单聊中推荐头像");
+            return;
+        }
+        if (!canRecommendChatAvatar(session.contactId)) {
+            showChatToast("请在这个角色的聊天 API 设置中开启图片识别");
+            return;
+        }
+        if (activeGenerationRuns.has(session.id)) {
+            showChatToast("请先等待对方回复");
+            return;
+        }
+        const history = loadChatMessages(session.id);
+        if (!sendRichMessage("image", { label: "推荐头像" }, "", image)) return;
+        setRichModal(null);
+        setPendingGenerate(false);
+        void runManagedGeneration({ history, avatarRecommendation: image, errorPrefix: "头像推荐失败" });
     };
 
     const sendSystemInstruction = (content: string): boolean => {
@@ -6399,6 +6447,13 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             {richModal === "photo" && (
                 <PhotoInputModal
                     onSend={(desc, imageDataUrl) => { setRichModal(null); sendRichMessage("image", { label: desc }, "", imageDataUrl); }}
+                    onClose={() => setRichModal(null)}
+                />
+            )}
+            {richModal === "avatar_recommendation" && (
+                <PhotoInputModal
+                    title="推荐头像"
+                    onSend={(_, image) => { if (image) recommendAvatar(image); }}
                     onClose={() => setRichModal(null)}
                 />
             )}

@@ -38,6 +38,7 @@ import { triggerDeleteFriendReaction } from "@/lib/friend-request-engine";
 import { loadCharacters } from "@/lib/character-storage";
 import { isAgentComputerConfigured } from "@/lib/agent-computer";
 import { CharacterComputerPage } from "./character-computer-page";
+import { getAvatarChangeReaction, setAvatarChangeReaction } from "@/lib/avatar-awareness";
 import { resolveUserIdentity, loadBindingConfig, loadPresets, resolveBinding } from "@/lib/settings-storage";
 import { getStatusRegionConfig, saveStatusRegionConfig, presetSupportsStatusRegion, isCustomStatusRegionActive, STATUS_REGION_SCHEME_TARGET, STATUS_REGION_UPDATED_EVENT, type StatusRegionConfig } from "@/lib/chat-status-region";
 import { downloadFile } from "@/lib/download-utils";
@@ -298,6 +299,7 @@ export function ChatSettingsPanel({
     const [videoBackground, setVideoBackground] = useState<string>(session.videoBackground || "");
     const [voiceBackground, setVoiceBackground] = useState<string>(session.voiceBackground || "");
     const [isPinned, setIsPinned] = useState(session.isPinned || false);
+    const [avatarReaction, setAvatarReaction] = useState(() => getAvatarChangeReaction(session.contactId));
     // 自定义状态栏（状态区）
     const [statusRegion, setStatusRegion] = useState<StatusRegionConfig>(() => getStatusRegionConfig(session.id));
     const [showStatusRegionDialog, setShowStatusRegionDialog] = useState(false);
@@ -1075,6 +1077,24 @@ export function ChatSettingsPanel({
                                     </div>
                                 </button>
                             </>
+                        )}
+                        {!session.isGroup && (
+                            <div className="menu-item">
+                                <ChatInfoIcon icon={Smile} color={BINDING_ACCENTS.preset} />
+                                <div className="menu-label-group">
+                                    <span className="menu-label">留意头像变化</span>
+                                    <span className="menu-desc">此角色下次聊天时，可以自然提起双方的头像变化</span>
+                                </div>
+                                <div className="menu-right">
+                                    <Toggle
+                                        checked={avatarReaction}
+                                        onChange={enabled => {
+                                            setAvatarReaction(enabled);
+                                            setAvatarChangeReaction(session.contactId, enabled);
+                                        }}
+                                    />
+                                </div>
+                            </div>
                         )}
                         <div className="menu-item">
                             <ChatInfoIcon icon={Smile} color={BINDING_ACCENTS.preset} />
