@@ -502,8 +502,9 @@ async function generateNPCReactionsViaLLM(
     );
     const isGeneratedActorAllowed = (actor: ReturnType<typeof resolveGeneratedMomentActor>["actor"]): boolean => {
         if (actor.authorType !== "character") return true;
-        if (post.authorType === "character" && actor.authorId === post.authorId) {
-            console.warn("[Moments] Skipping NPC-generated reaction by the post author character.");
+        // NPC generation must not impersonate main characters on character posts.
+        if (post.authorType === "character") {
+            console.warn("[Moments] Skipping NPC-generated reaction by a main character.");
             return false;
         }
         return isMomentRealCharacterAllowedForPost(post, actor.authorId, character.id);
