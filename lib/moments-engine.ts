@@ -5,7 +5,7 @@
 // ensuring full character settings, world books, long-term memory, and user persona.
 
 import { loadCharacters } from "./character-storage";
-import { loadChatContacts } from "./chat-storage";
+import { loadChatContacts, type ChatSession } from "./chat-storage";
 import type { Character } from "./character-types";
 import {
     addMomentPost,
@@ -25,7 +25,7 @@ import {
     loadMomentsConfig,
     updateMomentPost,
 } from "./moments-storage";
-import type { MomentPost, MomentComment, PendingReaction } from "./moments-types";
+import type { MomentPost, MomentComment, MomentPhotoReference, PendingReaction } from "./moments-types";
 import {
     resolveBinding,
     loadBindingConfig,
@@ -54,6 +54,15 @@ import { buildTwoLevelMomentThreads } from "./moments-comment-threading";
 import { DEFAULT_MOMENTS_BILINGUAL_PROMPT, resolveBilingualPrompt } from "./bilingual-prompt-defaults";
 import { generateImageFromConfiguredApi } from "./image-generation-service";
 import { isAbortError, throwIfAborted } from "./abort-utils";
+import {
+    finishMomentPhotoJob,
+    forgetRecommendedMomentPhoto,
+    getActiveMomentPhotoRecommendation,
+    momentPhotoReferenceHint,
+    MOMENT_PHOTO_DECISION_TAGS,
+    startMomentPhotoJob,
+} from "./moments-photo";
+import { stripXmlTagBlocks } from "./stream-preview";
 import { getChatImageFromIndexedDB, saveChatImageToIndexedDB } from "./chat-asset-storage";
 import {
     getVisibleMomentCommentsForCharacter,
@@ -304,7 +313,8 @@ async function triggerAIPost(characterId: string): Promise<void> {
         // Assemble prompt via shared pipeline
         const llmMessages = assemblePromptPayload(input);
 
-        // Append trigger instruction
+        const photoReferenceHint = momentPhotoReferenceHint(characterId, input.userIdentity?.name);
+        if (photoReferenceHint) llmMessages.push({ role: "system", content: photoReferenceHint });
         llmMessages.push({
             role: "user",
             content: "请发一条朋友圈。",
@@ -353,6 +363,7 @@ async function triggerAIPost(characterId: string): Promise<void> {
             content: parsed.content,
             photoDescription: parsed.photoDescription,
             photoUseReferenceImage: parsed.photoUseReferenceImage === true,
+            photoReference: parsed.photoReference,
             photoGenerationStatus: parsed.photoDescription ? "pending" : undefined,
             visibility,
         });
@@ -362,21 +373,59 @@ async function triggerAIPost(characterId: string): Promise<void> {
         }
 
         if (parsed.photoDescription) {
-            attachMomentPhotoInBackground(post.id, parsed.photoDescription, characterId, parsed.photoUseReferenceImage === true);
+            attachMomentPhotoInBackground(post.id, parsed.photoDescription, characterId, parsed.photoUseReferenceImage === true, undefined, parsed.photoReference);
         }
 
-        // Increment event counter for auto-summarization (native data read at summarization time)
-        incrementEventCounter(characterId);
-        maybeRunSummarization(characterId, character.name)
-            .catch(err => console.warn("[Moments] Summarization check failed:", err));
-
-        dispatchMomentsUpdated();
-        // Character's post → NPC reactions (not other main characters)
-        generateNPCReactions(post, character);
+        completeCharacterMomentPost(post, character);
 
     } finally {
         isGenerating = false;
     }
+}
+
+function completeCharacterMomentPost(post: MomentPost, character: Character): void {
+    incrementEventCounter(character.id);
+    maybeRunSummarization(character.id, character.name)
+        .catch(err => console.warn("[Moments] Summarization check failed:", err));
+    dispatchMomentsUpdated();
+    generateNPCReactions(post, character);
+}
+
+/** A decision embedded in a normal chat reply can settle only the photo offered to that request. */
+export async function applyMomentPhotoDecision(
+    session: ChatSession,
+    character: Character,
+    response: string,
+    offeredAssetId?: string,
+): Promise<{ text: string; settled: boolean }> {
+    const text = stripXmlTagBlocks(response, MOMENT_PHOTO_DECISION_TAGS);
+    if (text === response || !offeredAssetId || session.contactId !== character.id) return { text, settled: false };
+    const pending = getActiveMomentPhotoRecommendation(session);
+    if (pending?.assetId !== offeredAssetId) return { text, settled: false };
+
+    const decisions = [...response.matchAll(/<(moment_photo_publish|moment_photo_decline)>\s*([^\s<]+)(?:[ \t]*\r?\n([\s\S]*?))?\s*<\/\1>/gi)];
+    if (decisions.length !== 1 || decisions[0][2] !== offeredAssetId) return { text, settled: false };
+
+    // Only the tab that removes this exact invitation may publish it.
+    const consumed = await forgetRecommendedMomentPhoto(session, offeredAssetId).catch(error => {
+        console.warn("[Moments] Could not settle photo recommendation:", error);
+        return false;
+    });
+    if (!consumed) return { text, settled: true };
+
+    const [, decision, , rawCaption] = decisions[0];
+    if (decision.toLowerCase() === "moment_photo_publish") {
+        const caption = parseMomentPostResponse(rawCaption?.trim() || "")?.content || "";
+        const post = addMomentPost({
+            authorType: "character",
+            authorId: character.id,
+            content: caption,
+            photoUrl: `asset://${offeredAssetId}`,
+            visibility: loadChatContacts().map(contact => contact.characterId),
+        }, { allowDuplicateContent: true });
+        if (post) completeCharacterMomentPost(post, character);
+    }
+    return { text, settled: true };
 }
 
 /** Called when user publishes a post — trigger AI reactions. */
@@ -1149,11 +1198,12 @@ export function parseMomentPostResponse(rawText: string): {
     content: string;
     photoDescription?: string;
     photoUseReferenceImage?: boolean;
+    photoReference?: MomentPhotoReference;
 } | null {
     const blockMatch = rawText.match(/\[朋友圈\]\s*([\s\S]*?)\s*\[\/朋友圈\]/);
     const text = blockMatch ? blockMatch[1] : rawText;
 
-    const explicitPhotoMatch = text.match(/\[照片[:：]\s*(使用参考图|不使用参考图)\s*[:：]\s*([\s\S]*?)\]/);
+    const explicitPhotoMatch = text.match(/\[照片[:：]\s*(使用参考图|不使用参考图|使用用户参考图|使用双人参考图)\s*[:：]\s*([\s\S]*?)\]/);
     const legacyPhotoMatch = explicitPhotoMatch ? null : text.match(/\[照片[:：]\s*([\s\S]*?)\]/);
     const photoDescription = explicitPhotoMatch
         ? explicitPhotoMatch[2].trim()
@@ -1164,15 +1214,17 @@ export function parseMomentPostResponse(rawText: string): {
             ? /(?:自拍|对镜拍|selfie)/i.test(photoDescription || "")
             : false;
 
+    const photoReference = explicitPhotoMatch?.[1] === "使用用户参考图" ? "user"
+        : explicitPhotoMatch?.[1] === "使用双人参考图" ? "both" : undefined;
     const content = text
-        .replace(/\[照片[:：]\s*(?:使用参考图|不使用参考图)\s*[:：]\s*[\s\S]*?\]/g, "")
+        .replace(/\[照片[:：]\s*(?:使用参考图|不使用参考图|使用用户参考图|使用双人参考图)\s*[:：]\s*[\s\S]*?\]/g, "")
         .replace(/\[照片[:：]\s*[\s\S]*?\]/g, "")
         .replace(/\[朋友圈\]|\[\/朋友圈\]/g, "")
         .trim();
 
     if (!content) return null;
 
-    return { content, photoDescription, photoUseReferenceImage };
+    return { content, photoDescription, photoUseReferenceImage, photoReference };
 }
 
 // ── Helpers ──
@@ -1187,21 +1239,25 @@ export function attachMomentPhotoInBackground(
     characterId: string,
     useReferenceImage: boolean,
     signal?: AbortSignal,
+    photoReference?: MomentPhotoReference,
 ): void {
+    const job = startMomentPhotoJob(postId);
     void (async () => {
         let photoUrl: string | undefined;
         let errorMessage: string | undefined;
         let aborted = false;
         try {
-            photoUrl = await generateMomentPhotoUrl(description, characterId, useReferenceImage, signal);
+            photoUrl = await generateMomentPhotoUrl(description, characterId, useReferenceImage, signal, photoReference);
         } catch (error) {
             aborted = isAbortError(error);
             errorMessage = error instanceof Error ? error.message : String(error);
         }
+        if (!finishMomentPhotoJob(postId, job)) return;
         const reason = errorMessage || "生图配置未启用或生成失败";
-        updateMomentPost(postId, photoUrl
+        const updated = updateMomentPost(postId, photoUrl
             ? { photoUrl, photoGenerationStatus: "generated", photoGenerationError: undefined }
             : { photoGenerationStatus: "failed", photoGenerationError: reason });
+        if (!updated) return;
         dispatchMomentsUpdated();
         // 失败时只在当下弹一次提示（卡片上不再挂红字），中断不算失败
         if (!photoUrl && !aborted) dispatchMomentPhotoGenerationFailed(reason);
@@ -1220,6 +1276,7 @@ export async function generateMomentPhotoUrl(
     characterId: string,
     useReferenceImage: boolean,
     signal?: AbortSignal,
+    photoReference?: MomentPhotoReference,
 ): Promise<string | undefined> {
     try {
         throwIfAborted(signal);
@@ -1227,6 +1284,7 @@ export async function generateMomentPhotoUrl(
             description,
             characterId,
             useReferenceImage,
+            momentPhotoReference: photoReference,
             signal,
         });
         throwIfAborted(signal);
@@ -1237,6 +1295,8 @@ export async function generateMomentPhotoUrl(
     } catch (error) {
         if (isAbortError(error)) throw error;
         console.warn("[Moments] Image generation failed:", error);
+        // Surface reference/API errors so the installed image provider can be diagnosed.
+        if (photoReference) throw error;
         return undefined;
     }
 }

@@ -14,14 +14,14 @@ import {
     deleteMomentCommentThread,
 } from "@/lib/moments-storage";
 import { loadCharacters } from "@/lib/character-storage";
-import { resolveUserIdentity } from "@/lib/settings-storage";
+import { resolveUserIdentity, loadImageGenerationSettings } from "@/lib/settings-storage";
 import { buildTwoLevelMomentThreads } from "@/lib/moments-comment-threading";
 import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
 import { splitBilingualText } from "@/lib/bilingual-text";
 import { retryMomentGeneratedPhoto } from "@/lib/generated-image-retry";
-import { hasCharacterReferenceImage } from "@/lib/image-generation-service";
+import { isMomentPhotoJobRunning, replaceMomentPhoto } from "@/lib/moments-photo";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
-import { Trash2, MoreHorizontal, MapPin, Heart, MessageCircle, Pencil } from "lucide-react";
+import { Trash2, MoreHorizontal, MapPin, Heart, MessageCircle, Pencil, ImagePlus } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui";
 
 type Props = {
@@ -31,6 +31,9 @@ type Props = {
     onOpenCommentComposer?: (post: MomentPost) => void;
     onOpenReplyComposer?: (post: MomentPost, comment: MomentComment, replyName: string) => void;
 };
+
+type PhotoMode = "character" | "user" | "both" | "none";
+const postPhotoMode = (post: MomentPost): PhotoMode => post.photoReference ?? (post.photoUseReferenceImage ? "character" : "none");
 
 const DEFAULT_MOMENT_AVATAR_SRC = "/images/default-moment-avatar.png";
 
@@ -44,8 +47,9 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const [photoPromptDraft, setPhotoPromptDraft] = useState("");
     const [photoRegenerating, setPhotoRegenerating] = useState(false);
     const characterId = post.authorType === "character" ? post.authorId : undefined;
-    const [hasRef, setHasRef] = useState(() => hasCharacterReferenceImage(characterId));
-    const [photoUseReferenceDraft, setPhotoUseReferenceDraft] = useState(post.photoUseReferenceImage === true);
+    const [photoMode, setPhotoMode] = useState<PhotoMode>(() => postPhotoMode(post));
+    const replacePhotoInput = useRef<HTMLInputElement>(null);
+    const [photoReplacing, setPhotoReplacing] = useState(false);
     const [showFallbackPreview, setShowFallbackPreview] = useState(false);
     // photoRetryError 只用于提示词弹窗内的即时校验；生成失败改用一次性弹窗，不再挂红字
     const [photoRetryError, setPhotoRetryError] = useState("");
@@ -56,7 +60,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const [editingPostOpen, setEditingPostOpen] = useState(false);
     const [postContentDraft, setPostContentDraft] = useState("");
     const [postPhotoDescDraft, setPostPhotoDescDraft] = useState("");
-    const [postUseReferenceDraft, setPostUseReferenceDraft] = useState(false);
+    const [postPhotoModeDraft, setPostPhotoModeDraft] = useState<PhotoMode>("none");
     const [postLocationDraft, setPostLocationDraft] = useState("");
     const [editingComment, setEditingComment] = useState<MomentComment | null>(null);
     const [commentDraft, setCommentDraft] = useState("");
@@ -90,7 +94,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     // 如果落库状态为 pending 但实际并没有任何异步任务在跑（比如被刷新/大退杀掉了），
     // 且帖子本身已有正常 photoUrl，将残留的 pending 复位，防止变成僵尸任务。
     useEffect(() => {
-        if (post.photoUrl && post.photoGenerationStatus === "pending" && !photoRegenerating) {
+        if (post.photoUrl && post.photoGenerationStatus === "pending" && !photoRegenerating && !isMomentPhotoJobRunning(post.id)) {
             updateMomentPost(post.id, { photoGenerationStatus: "generated" });
         }
     }, [post.id, post.photoUrl, post.photoGenerationStatus, photoRegenerating]);
@@ -120,6 +124,9 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
 
     const authorName = getAuthorName(post.authorType, post.authorId);
     const authorAvatar = getAuthorAvatar(post.authorType, post.authorId);
+    const imageSettings = loadImageGenerationSettings();
+    const hasCharacterRef = imageSettings.provider !== "novelai" && !!characterId && !!imageSettings.characterReferences[characterId]?.assetId;
+    const hasUserRef = imageSettings.provider !== "novelai" && !!characterId && !!imageSettings.momentUserReferences?.[characterId]?.assetId;
 
     // Time formatting
     const timeAgo = formatTimeAgo(post.createdAt);
@@ -164,7 +171,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const openPostEditor = () => {
         setPostContentDraft(post.content);
         setPostPhotoDescDraft(post.photoDescription || "");
-        setPostUseReferenceDraft(post.photoUseReferenceImage === true);
+        setPostPhotoModeDraft(postPhotoMode(post));
         setPostLocationDraft(post.location || "");
         setShowPostActions(false);
         setEditingPostOpen(true);
@@ -177,7 +184,9 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         updateMomentPost(post.id, {
             content,
             photoDescription: photoDescription || undefined,
-            photoUseReferenceImage: photoDescription ? postUseReferenceDraft : false,
+            photoUseReferenceImage: Boolean(photoDescription) && postPhotoModeDraft === "character",
+            photoReference: photoDescription && (postPhotoModeDraft === "user" || postPhotoModeDraft === "both")
+                ? postPhotoModeDraft : undefined,
             location: postLocationDraft.trim() || undefined,
         });
         setEditingPostOpen(false);
@@ -260,24 +269,21 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         && Boolean(post.photoUrl)
         && Boolean(post.photoDescription?.trim());
     const openPhotoPromptEditor = useCallback(() => {
-        const latestHasRef = hasCharacterReferenceImage(characterId);
-        setHasRef(latestHasRef);
         setPhotoPromptDraft(post.photoDescription?.trim() || "");
-        setPhotoUseReferenceDraft(latestHasRef && post.photoUseReferenceImage === true);
+        setPhotoMode(postPhotoMode(post));
         setPhotoRetryError("");
         setShowPhotoPromptEditor(true);
-    }, [characterId, post.photoDescription, post.photoUseReferenceImage]);
+    }, [post]);
     const handleRegeneratePhotoWithPrompt = useCallback(() => {
         const nextDescription = photoPromptDraft.trim();
         if (!nextDescription) {
             setPhotoRetryError("提示词不能为空");
             return;
         }
-        const latestHasRef = hasCharacterReferenceImage(characterId);
         setShowPhotoPromptEditor(false);
         setPhotoRegenerating(true);
         setPhotoRetryError("");
-        retryMomentGeneratedPhoto(post, nextDescription, latestHasRef ? photoUseReferenceDraft : undefined)
+        retryMomentGeneratedPhoto(post, nextDescription, photoMode === "character", photoMode === "user" || photoMode === "both" ? photoMode : null)
             .then(async (updated) => {
                 if (updated?.photoUrl?.startsWith("asset://")) {
                     const assetId = updated.photoUrl.slice(8);
@@ -300,10 +306,44 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
             .finally(() => {
                 setPhotoRegenerating(false);
             });
-    }, [characterId, onUpdate, photoPromptDraft, photoUseReferenceDraft, post]);
+    }, [onUpdate, photoPromptDraft, photoMode, post]);
+
+    const selectReplacementPhoto = async (file?: File) => {
+        if (!file || photoReplacing) return;
+        setPhotoReplacing(true);
+        try {
+            await replaceMomentPhoto(post.id, file);
+            onUpdate();
+        } catch (error) {
+            setPhotoFailureNotice(error instanceof Error ? error.message : "更换配图失败");
+        } finally {
+            setPhotoReplacing(false);
+        }
+    };
+
+    const photoModeOptions = (mode: PhotoMode) => (
+        <>
+            <option value="none">不使用参考图</option>
+            {(hasCharacterRef || mode === "character") && <option value="character">角色参考图</option>}
+            {(hasUserRef || mode === "user") && <option value="user">用户人设参考图</option>}
+            {((hasUserRef && hasCharacterRef) || mode === "both") && <option value="both">双人参考图</option>}
+        </>
+    );
 
     return (
         <div data-moment-post-id={post.id} className="feed-post relative border-b-[2.5px] border-[var(--c-card-border)] pb-5 mb-5 w-full bg-transparent px-4 pt-2">
+            <input
+                ref={replacePhotoInput}
+                type="file"
+                accept="image/*"
+                aria-label="选择朋友圈配图"
+                className="hidden"
+                onChange={event => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = "";
+                    void selectReplacementPhoto(file);
+                }}
+            />
             {/* Header row: avatar + name */}
             <div className="feed-post-header flex items-center gap-3 mb-3">
                 <div
@@ -336,6 +376,13 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                         <button type="button" onClick={openPostEditor}>
                             <Pencil size={14} strokeWidth={1.75} />
                             <span>编辑动态</span>
+                        </button>
+                        <button type="button" disabled={photoReplacing} onClick={() => {
+                            setShowPostActions(false);
+                            replacePhotoInput.current?.click();
+                        }}>
+                            <ImagePlus size={14} strokeWidth={1.75} />
+                            <span>{photoReplacing ? "正在保存配图…" : post.photoUrl || post.photoDescription ? "更换配图" : "添加配图"}</span>
                         </button>
                         {onRequestDelete && (
                             <button
@@ -431,19 +478,12 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                 placeholder="输入图片提示词"
                                 disabled={photoRegenerating}
                             />
-                            {hasRef ? (
-                                <label className="chat-generated-image-prompt-check">
-                                    <input
-                                        type="checkbox"
-                                        checked={photoUseReferenceDraft}
-                                        disabled={photoRegenerating}
-                                        onChange={e => setPhotoUseReferenceDraft(e.target.checked)}
-                                    />
-                                    <span>使用角色参考图（角色出镜）</span>
-                                </label>
-                            ) : (
-                                <div className="chat-generated-image-prompt-empty-hint">该角色未配置参考图</div>
-                            )}
+                            <label className="feed-post-edit-field">
+                                <span>配图参考图</span>
+                                <select className="ui-input" value={photoMode} onChange={e => setPhotoMode(e.target.value as PhotoMode)}>
+                                    {photoModeOptions(photoMode)}
+                                </select>
+                            </label>
                             {photoRetryError && <div className="feed-post-photo-retry-error">{photoRetryError}</div>}
                         </div>
                         <div className="modal-footer" data-ui="modal-footer">
@@ -493,14 +533,12 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                     placeholder="不需要图片描述时留空"
                                 />
                             </label>
-                            <label className="feed-post-edit-check">
-                                <input
-                                    type="checkbox"
-                                    checked={postUseReferenceDraft}
-                                    disabled={!postPhotoDescDraft.trim()}
-                                    onChange={e => setPostUseReferenceDraft(e.target.checked)}
-                                />
-                                <span>图片使用角色参考图</span>
+                            <label className="feed-post-edit-field">
+                                <span>配图参考图</span>
+                                <select className="ui-input" value={postPhotoModeDraft} disabled={!postPhotoDescDraft.trim()}
+                                    onChange={e => setPostPhotoModeDraft(e.target.value as PhotoMode)}>
+                                    {photoModeOptions(postPhotoModeDraft)}
+                                </select>
                             </label>
                             <label className="feed-post-edit-field">
                                 <span>地点</span>

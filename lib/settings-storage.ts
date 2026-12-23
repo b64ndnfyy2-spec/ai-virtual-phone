@@ -810,6 +810,9 @@ function normalizeImageGenerationSettings(settings: Partial<ImageGenerationSetti
         activeOpenAiPresetId,
         novelai,
         characterReferences: refs,
+        momentUserReferences: settings?.momentUserReferences && typeof settings.momentUserReferences === "object"
+            ? settings.momentUserReferences
+            : {},
         imageHosting: {
             ...DEFAULT_IMAGE_GENERATION_SETTINGS.imageHosting,
             ...hosting,

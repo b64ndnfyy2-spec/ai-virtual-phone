@@ -1,6 +1,8 @@
 // lib/moments-types.ts
 // Type definitions for the Moments (朋友圈) feature.
 
+export type MomentPhotoReference = "user" | "both";
+
 export type MomentPost = {
     id: string;                     // "moment_timestamp_random"
     authorType: "user" | "character";
@@ -9,6 +11,7 @@ export type MomentPost = {
     photoUrl?: string;              // user-uploaded base64 image
     photoDescription?: string;      // AI-generated photo description (for placeholder rendering)
     photoUseReferenceImage?: boolean; // AI-generated photo should use character reference image
+    photoReference?: MomentPhotoReference;
     photoGenerationStatus?: "pending" | "failed" | "generated";
     photoGenerationPrompt?: string;
     photoGenerationError?: string;

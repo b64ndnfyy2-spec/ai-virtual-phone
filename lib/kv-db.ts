@@ -225,6 +225,22 @@ export function kvRemove(key: string): void {
         console.warn("[KvDB] delete failed:", key, err));
 }
 
+/** Conditionally consume a stored value, including concurrent requests from other tabs. */
+export async function kvRemoveIfValue(key: string, expectedValue: string): Promise<boolean> {
+    const { removed, storedValue } = await kvDb.transaction("rw", kvDb.entries, async () => {
+        const row = await kvDb.entries.get(key);
+        if (row?.value !== expectedValue) return { removed: false, storedValue: row?.value };
+        await kvDb.entries.delete(key);
+        return { removed: true, storedValue: undefined };
+    });
+    if (_cache.get(key) === expectedValue) {
+        if (storedValue === undefined) _cache.delete(key);
+        else _cache.set(key, storedValue);
+    }
+    if (removed && isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, expectedValue);
+    return removed;
+}
+
 // ── Iterate keys with a prefix (for dynamic keys) ──
 export function kvKeysWithPrefix(prefix: string): string[] {
     const result: string[] = [];

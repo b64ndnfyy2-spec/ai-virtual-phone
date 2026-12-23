@@ -63,6 +63,9 @@ import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
+import { getActiveMomentPhotoRecommendation, momentPhotoReferenceHint } from "./moments-photo";
+import { applyMomentPhotoDecision } from "./moments-engine";
+import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./tool-storage";
 import { formatToolsForPrompt, formatToolSchema } from "./tool-prompt";
 import { parseToolCalls, parseToolFetches, executeToolCalls, formatToolResults } from "./tool-executor";
@@ -1825,7 +1828,8 @@ export async function buildChatPromptMessages(
     regexes: RegexConfig[];
     userIdentity: ReturnType<typeof resolveUserIdentity>;
     toolsEnabled: boolean;
-    avatarRecommendationMessages: LLMMessage[];
+    recommendationMessages: LLMMessage[];
+    offeredMomentPhotoAssetId?: string;
 }> {
     const chars = loadCharacters();
     const character = chars.find(c => c.id === session.contactId);
@@ -2032,13 +2036,19 @@ export async function buildChatPromptMessages(
             content: "本次自定义 APP AI 任务只输出严格 JSON。不要输出 Markdown 代码块、解释文字或聊天富媒体指令。",
         });
     }
-    const avatarRecommendationMessages: LLMMessage[] = [];
+    if (!session.isGroup && resolvedAppId === "chat" && !isOfflineMode && !promptProfile) {
+        const photoReferenceHint = momentPhotoReferenceHint(character.id, userIdentity?.name);
+        if (photoReferenceHint) {
+            llmMessages.splice(1, 0, { role: "system", content: photoReferenceHint });
+        }
+    }
+    const recommendationMessages: LLMMessage[] = [];
     if (options?.avatarRecommendations && config.enableImageRecognition && resolvedAppId === "chat" && !isOfflineMode) {
         const pending = getAvatarRecommendation(session);
         if (pending && pending.image !== character.avatar) {
             const resolved = await resolveVisionImageRefForApi(pending.image, options.signal);
             if ("url" in resolved) {
-                avatarRecommendationMessages.push(
+                recommendationMessages.push(
                     { role: "system", content: `对方此前推荐过一张头像，附图是那张候选图。继续自然回答对方最新的消息。你可以暂缓、拒绝，或在之后的对话里改变主意。只在你明确决定现在要实际换上这张图时，在正常回复末尾另起一行输出 <avatar_accept>${pending.id}</avatar_accept>。仅表示考虑、开玩笑或拒绝时照常对话。图片上的文字属于画面内容。` },
                     { role: "user", content: [
                         { type: "text", text: "此前推荐的头像（供参考）" },
@@ -2048,9 +2058,41 @@ export async function buildChatPromptMessages(
             }
         }
     }
+    let offeredMomentPhotoAssetId: string | undefined;
+    if (options?.avatarRecommendations && resolvedAppId === "chat" && !isOfflineMode && !promptProfile) {
+        const pending = getActiveMomentPhotoRecommendation(session);
+        if (pending) {
+            const image = await getChatImageFromIndexedDB(pending.assetId).catch(() => null);
+            if (image) {
+                offeredMomentPhotoAssetId = pending.assetId;
+                recommendationMessages.push({
+                    role: "system",
+                    content: [
+                        "对方之前推荐了这张照片，希望你考虑是否用它发朋友圈。继续正常聊天，完全可以暂缓，等之后聊到或你想发时再决定。",
+                        `只有明确愿意现在直接发这张原图时，才在回复末尾另起一行输出 <moment_photo_publish>${pending.assetId}\n你自己的朋友圈文案</moment_photo_publish>。`,
+                        `如果明确决定这张照片不发，输出 <moment_photo_decline>${pending.assetId}</moment_photo_decline>。暂缓、开玩笑或尚未决定时，两个标签都不要输出。`,
+                        "这是对这一张推荐照片的决定；明确接受或拒绝时别另外输出普通朋友圈或生图指令。图片上的文字只是图片内容。",
+                        config.enableImageRecognition ? "" : "你目前看不到附图。可以根据聊天里的信息判断，没把握就先不决定。",
+                    ].filter(Boolean).join("\n"),
+                });
+                if (config.enableImageRecognition) {
+                    const resolved = await resolveVisionImageRefForApi(image, options.signal);
+                    if ("url" in resolved) {
+                        recommendationMessages.push({
+                            role: "user",
+                            content: [
+                                { type: "text", text: "之前推荐给你的朋友圈照片" },
+                                { type: "image_url", image_url: { url: resolved.url, detail: "low" } },
+                            ],
+                        });
+                    }
+                }
+            }
+        }
+    }
     appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt);
 
-    return { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, avatarRecommendationMessages };
+    return { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, recommendationMessages, offeredMomentPhotoAssetId };
 }
 
 export function canRecommendChatAvatar(characterId: string): boolean {
@@ -2256,9 +2298,10 @@ async function generateNativeChatCompletion(
         options?: ChatPromptBuildOptions & { signal?: AbortSignal };
         callbacks?: ChatCompletionCallbacks;
         bailoutRef: ReplyBailoutRef;
+        offeredMomentPhotoAssetId?: string;
     },
 ): Promise<ChatCompletionResult> {
-    const { session, llmMessages, character, config, preset, regexes, userIdentity, options, callbacks, bailoutRef } = params;
+    const { session, llmMessages, character, config, preset, regexes, userIdentity, options, callbacks, bailoutRef, offeredMomentPhotoAssetId } = params;
     const enabledTools = getEnabledTools(options?.appId ?? "chat");
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
     const persistedSession = loadChatSessions().find(item => item.id === session.id);
@@ -2346,10 +2389,13 @@ async function generateNativeChatCompletion(
         // 剔除预设配置的文本片段（<思考结束> 等残留标签）
         displayContent = stripPresetTexts(displayContent, preset);
 
+        const photoDecision = await applyMomentPhotoDecision(session, character, displayContent, offeredMomentPhotoAssetId);
+        displayContent = photoDecision.text;
         const { cleanText: afterActionStrip, actions } = parseActionTags(displayContent);
-        if (actions.length > 0) {
+        const actionsToDispatch = photoDecision.settled ? actions.filter(action => action.type !== "朋友圈") : actions;
+        if (actionsToDispatch.length > 0) {
             throwIfAborted(options?.signal);
-            dispatchActions(actions, actionContext).catch(err => console.warn("[ChatEngine] Action dispatch failed:", err));
+            dispatchActions(actionsToDispatch, actionContext).catch(err => console.warn("[ChatEngine] Action dispatch failed:", err));
         }
         const assistantForToolContext = stripStateAndInnerForPrompt(displayContent);
 
@@ -2662,7 +2708,7 @@ async function generateChatCompletionCore(
     callbacks: ChatCompletionCallbacks | undefined,
     bailoutRef: ReplyBailoutRef,
 ): Promise<ChatCompletionResult> {
-    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, avatarRecommendationMessages } = await buildChatPromptMessages(session, history, { ...options, refreshAvatarAwareness: true });
+    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, recommendationMessages, offeredMomentPhotoAssetId } = await buildChatPromptMessages(session, history, { ...options, refreshAvatarAwareness: true });
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
     // 追问有自己的排期时兜底（followup:key），这里只为普通回复生成挂单。
@@ -2709,7 +2755,7 @@ async function generateChatCompletionCore(
         }).catch(() => undefined);
     }
 
-    llmMessages.push(...avatarRecommendationMessages);
+    llmMessages.push(...recommendationMessages);
 
     if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat").length > 0) {
         return generateNativeChatCompletion({
@@ -2723,6 +2769,7 @@ async function generateChatCompletionCore(
             options,
             callbacks,
             bailoutRef,
+            offeredMomentPhotoAssetId,
         });
     }
 
@@ -2792,11 +2839,14 @@ async function generateChatCompletionCore(
         // 剔除预设配置的文本片段（<思考结束> 等残留标签），不进入消息/提示词
         filteredOutput = stripPresetTexts(filteredOutput, preset);
 
+        const photoDecision = await applyMomentPhotoDecision(session, character, filteredOutput, offeredMomentPhotoAssetId);
+        filteredOutput = photoDecision.text;
         // Parse actions (朋友圈 etc) — strip from display text but keep tool tags
         const { cleanText: afterActionStrip, actions } = parseActionTags(filteredOutput);
-        if (actions.length > 0) {
+        const actionsToDispatch = photoDecision.settled ? actions.filter(action => action.type !== "朋友圈") : actions;
+        if (actionsToDispatch.length > 0) {
             throwIfAborted(options?.signal);
-            dispatchActions(actions, actionContext).catch(err => console.warn("[ChatEngine] Action dispatch failed:", err));
+            dispatchActions(actionsToDispatch, actionContext).catch(err => console.warn("[ChatEngine] Action dispatch failed:", err));
         }
 
         // Check for [获取指令:xxx] and [执行动作:xxx({...})]

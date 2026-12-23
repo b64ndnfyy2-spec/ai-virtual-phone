@@ -323,28 +323,32 @@ export const IMAGE_GEN_PROXY_URL = (process.env.NEXT_PUBLIC_IMAGE_GEN_PROXY_URL 
 async function generateImageDirect(params: {
   settings: ImageGenerationSettings;
   prompt: string;
-  referenceImageDataUrl: string | null;
+  referenceImages: string[];
   signal?: AbortSignal;
   /** 走通用代理:请求发往代理地址,真实上游放进 x-upstream-base-url 头 */
   proxyBaseUrl?: string;
 }): Promise<ImageGenerationApiResponse> {
-  const { settings, prompt, referenceImageDataUrl, signal, proxyBaseUrl } = params;
+  const { settings, prompt, referenceImages, signal, proxyBaseUrl } = params;
   throwIfAborted(signal);
-  const hasReference = Boolean(referenceImageDataUrl);
+  const hasReference = referenceImages.length > 0;
   const url = buildImageUrl(proxyBaseUrl || settings.baseUrl, hasReference ? "edits" : "generations");
   const headers: Record<string, string> = { Authorization: `Bearer ${settings.apiKey}` };
   if (proxyBaseUrl) headers["x-upstream-base-url"] = normalizeBaseUrl(settings.baseUrl);
   let body: BodyInit;
 
   if (hasReference) {
-    const converted = dataUrlToBlob(referenceImageDataUrl || "");
-    if (!converted) throw new Error("参考图格式无效");
     const form = new FormData();
     form.set("model", settings.model);
     form.set("prompt", prompt);
     if (settings.size && settings.size !== "auto") form.set("size", settings.size);
     if (settings.quality && settings.quality !== "auto") form.set("quality", settings.quality);
-    form.append("image", converted.blob, `reference.${imageExtension(converted.mimeType)}`);
+    for (const [index, dataUrl] of referenceImages.entries()) {
+      const converted = dataUrlToBlob(dataUrl);
+      if (!converted) throw new Error("参考图格式无效");
+      const field = referenceImages.length === 1 ? "image" : "image[]";
+      const filename = referenceImages.length === 1 ? "reference" : `reference-${index + 1}`;
+      form.append(field, converted.blob, `${filename}.${imageExtension(converted.mimeType)}`);
+    }
     body = form;
   } else {
     headers["Content-Type"] = "application/json";
@@ -391,7 +395,7 @@ const directCorsFailedBaseUrls = new Set<string>();
 async function generateImageViaServerOrProxy(params: {
   settings: ImageGenerationSettings;
   prompt: string;
-  referenceImageDataUrl: string | null;
+  referenceImages: string[];
   signal?: AbortSignal;
 }): Promise<ImageGenerationApiResponse> {
   if (IMAGE_GEN_PROXY_URL) {
@@ -424,10 +428,10 @@ async function generateImageViaServerOrProxy(params: {
 async function generateImageViaServer(params: {
   settings: ImageGenerationSettings;
   prompt: string;
-  referenceImageDataUrl: string | null;
+  referenceImages: string[];
   signal?: AbortSignal;
 }): Promise<ImageGenerationApiResponse> {
-  const { settings, prompt, referenceImageDataUrl, signal } = params;
+  const { settings, prompt, referenceImages, signal } = params;
   throwIfAborted(signal);
   // 防"无限卡住":函数被平台中途击杀时流可能既不关闭也不报错。
   // 总超时 180s + 断流检测(心跳每 3s 一个字节,超过 25s 没有任何字节视为断流)。
@@ -449,7 +453,8 @@ async function generateImageViaServer(params: {
         prompt,
         size: settings.size,
         quality: settings.quality,
-        referenceImageDataUrl: referenceImageDataUrl || undefined,
+        referenceImageDataUrl: referenceImages.length === 1 ? referenceImages[0] : undefined,
+        referenceImageDataUrls: referenceImages.length > 1 ? referenceImages : undefined,
       }),
     });
     throwIfAborted(signal);
@@ -728,6 +733,7 @@ export async function generateImageFromConfiguredApi(params: {
   description: string;
   characterId?: string;
   useReferenceImage?: boolean;
+  momentPhotoReference?: import("./moments-types").MomentPhotoReference;
   settings?: ImageGenerationSettings;
   signal?: AbortSignal;
 }): Promise<ImageGenerationResult | null> {
@@ -739,6 +745,7 @@ export async function generateImageFromConfiguredApi(params: {
 
   // NovelAI 模式
   if (settings.provider === "novelai") {
+    if (params.momentPhotoReference) throw new Error("当前生图引擎不支持朋友圈人物参考图");
     const naiApiKey = settings.novelai?.apiKey?.trim();
     if (!naiApiKey) return null;
 
@@ -779,20 +786,31 @@ export async function generateImageFromConfiguredApi(params: {
   const openaiSettings = openaiPreset ? { ...settings, ...openaiPreset } : settings;
   if (!openaiSettings.apiKey.trim() || !openaiSettings.baseUrl.trim() || !openaiSettings.model.trim()) return null;
 
-  const reference = params.characterId ? settings.characterReferences[params.characterId] : undefined;
-  const rawReferenceImageDataUrl = params.useReferenceImage && reference?.assetId
-    ? await getChatImageFromIndexedDB(reference.assetId)
-    : null;
+  const characterAssetId = params.characterId && settings.characterReferences[params.characterId]?.assetId;
+  const userAssetId = params.characterId && settings.momentUserReferences?.[params.characterId]?.assetId;
+  const referenceImages: string[] = [];
+  const needsCharacter = params.momentPhotoReference === "both" || (!params.momentPhotoReference && params.useReferenceImage);
+  if (needsCharacter) {
+    const dataUrl = characterAssetId && await getChatImageFromIndexedDB(characterAssetId);
+    if (dataUrl) referenceImages.push(await normalizeReferenceImageForEdit(dataUrl));
+    else if (params.momentPhotoReference === "both") throw new Error("缺少角色参考图，请在生图设置里重新上传");
+  }
+  if (params.momentPhotoReference) {
+    const dataUrl = userAssetId && await getChatImageFromIndexedDB(userAssetId);
+    if (!dataUrl) throw new Error("缺少用户人设参考图，请在生图设置里重新上传");
+    referenceImages.push(await normalizeReferenceImageForEdit(dataUrl));
+  }
   throwIfAborted(params.signal);
-  const referenceImageDataUrl = rawReferenceImageDataUrl
-    ? await normalizeReferenceImageForEdit(rawReferenceImageDataUrl)
-    : null;
-  throwIfAborted(params.signal);
-  const prompt = mergePrompt(description, openaiSettings.extraPrompt);
+  const identityGuide = params.momentPhotoReference === "both"
+    ? "Reference 1 shows the character posting this Moment. Reference 2 shows their chat partner, the user persona. Match each person's facial features to their own reference and keep the two identities distinct."
+    : params.momentPhotoReference === "user"
+      ? "The reference shows the user persona, the posting character's chat partner. Preserve this person's facial features."
+      : "";
+  const prompt = mergePrompt(identityGuide ? `${description}\n${identityGuide}` : description, openaiSettings.extraPrompt);
 
   const data = openaiSettings.requestMode === "direct"
-    ? await generateImageDirect({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal })
-    : await generateImageViaServerOrProxy({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal });
+    ? await generateImageDirect({ settings: openaiSettings, prompt, referenceImages, signal: params.signal })
+    : await generateImageViaServerOrProxy({ settings: openaiSettings, prompt, referenceImages, signal: params.signal });
 
   throwIfAborted(params.signal);
   const mimeType = data.mimeType || "image/png";
@@ -806,7 +824,7 @@ export async function generateImageFromConfiguredApi(params: {
     blob,
     mimeType,
     prompt,
-    usedReferenceImage: Boolean(referenceImageDataUrl),
+    usedReferenceImage: referenceImages.length > 0,
     revisedPrompt: data.revisedPrompt,
   };
 }

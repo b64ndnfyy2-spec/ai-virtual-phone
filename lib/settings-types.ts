@@ -245,6 +245,8 @@ export type ImageGenerationSettings = {
         assetId: string;
         updatedAt: number;
     }>;
+    /** User persona reference for Moments, configured separately for each character. */
+    momentUserReferences?: ImageGenerationSettings["characterReferences"];
     imageHosting: ImageHostingSettings;
 };
 

@@ -49,7 +49,15 @@ export function splitStreamPreviewSegments(text: string): string[] {
 export function cleanStreamText(raw: string, options?: { stripXmlTags?: readonly string[]; stripLiterals?: readonly string[] }): string {
     if (!raw) return "";
     let text = raw;
-    if (options?.stripXmlTags?.length) text = stripXmlTagBlocks(text, options.stripXmlTags);
+    const hiddenTags = options?.stripXmlTags;
+    if (hiddenTags?.length) {
+        text = stripXmlTagBlocks(text, hiddenTags);
+        // Stream chunks can end partway through the opening tag's name.
+        const partialTag = text.match(/<([a-z_][\w-]*)$/i);
+        if (partialTag && hiddenTags.some(tag => tag.trim().toLowerCase().startsWith(partialTag[1].toLowerCase()))) {
+            text = text.slice(0, partialTag.index);
+        }
+    }
     if (options?.stripLiterals?.length) text = stripLiteralTexts(text, options.stripLiterals);
     // 成对富媒体块整块剥掉
     text = text.replace(/\[状态栏\][\s\S]*?\[\/状态栏\]/gi, "");

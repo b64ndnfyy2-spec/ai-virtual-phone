@@ -87,6 +87,7 @@ import { GROUP_SELF_KEY, canGroupAdminAct, applyGroupAdminAction, buildGroupAdmi
 import { extractTextToolDirectiveText } from "@/lib/text-tool-protocol";
 import { emitChatPluginEvent, getChatPluginHookBus, runChatPluginTransform } from "@/lib/chat-plugin-hooks";
 import { CHAT_PLUGIN_TOAST_EVENT, getChatPluginRuntime } from "@/lib/chat-plugin-runtime";
+import { forgetRecommendedMomentPhoto, getRecommendedMomentPhoto, isMomentRecommendationImage, MOMENT_PHOTO_DECISION_TAGS, recommendMomentPhoto } from "@/lib/moments-photo";
 import { ChatPluginSlot } from "@/components/chat/chat-plugin-slot";
 
 // ── Call system message detection ──────────────────────────
@@ -1602,6 +1603,7 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
         return {
             online: [
                 "avatar_accept",
+                ...MOMENT_PHOTO_DECISION_TAGS,
                 ...(preset?.online_thinking_enabled === true
                     ? withThoughtCompat(preset.online_thinking_tag?.trim() || "thinking")
                     : []),
@@ -2834,7 +2836,7 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
         if (recommendation.character) setCharacter(recommendation.character);
         aiResponseText = recommendation.text;
         const rawResponseText = options?.rawResponseText
-            ? stripXmlTagBlocks(options.rawResponseText, ["avatar_accept"])
+            ? stripXmlTagBlocks(options.rawResponseText, ["avatar_accept", ...MOMENT_PHOTO_DECISION_TAGS])
             : aiResponseText;
         const previousState = session.isGroup
             ? getLatestStateValues(session.id)
@@ -4924,6 +4926,9 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
     /** Reusable context menu for user/assistant bubbles */
     const renderBubbleContextMenu = (m: ChatMessage, options?: { allowMultiSelect?: boolean }) => {
         const storedMessageId = getStoredActionMessageId(m);
+        const canRecommend = !session.isGroup && !session.isBlacklisted && isMomentRecommendationImage(m);
+        const recommendation = canRecommend ? getRecommendedMomentPhoto(session) : null;
+        const isRecommended = recommendation?.messageId === m.id;
         const menu = (
             <div
                 onPointerDown={e => e.stopPropagation()}
@@ -4972,6 +4977,22 @@ export function ChatRoom({ session, active, onBack, onDeleted }: ChatRoomProps) 
                     <button onClick={() => handleDeleteMessage(storedMessageId)} className="ctx-menu-btn ctx-menu-btn-danger">删除</button>
                     <button onClick={() => handleDeleteMessagesFrom(storedMessageId)} className="ctx-menu-btn ctx-menu-btn-danger">删除以下</button>
                 </div>
+                {canRecommend && (
+                    <button type="button" className="ctx-menu-btn" onClick={() => {
+                        setActiveMessageId(null);
+                        if (isRecommended && recommendation) {
+                            void forgetRecommendedMomentPhoto(session, recommendation.assetId)
+                                .then(removed => showChatToast(removed ? "已取消朋友圈推荐" : "这次推荐已经结束或更新"))
+                                .catch(() => showChatToast("取消推荐失败，请重试"));
+                            return;
+                        }
+                        void recommendMomentPhoto(session, m)
+                            .then(saved => {
+                                if (saved) showChatToast("已推荐，TA之后聊天时可以决定发不发");
+                            })
+                            .catch(error => showChatToast(error instanceof Error ? error.message : "照片推荐失败", 3500));
+                    }}>{isRecommended ? "取消朋友圈推荐" : "推荐给TA发朋友圈"}</button>
+                )}
                 {(() => {
                     // 聊天插件注册的消息操作菜单项
                     const pluginActions = getChatPluginRuntime().getMessageActions(m);

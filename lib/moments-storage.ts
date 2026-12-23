@@ -99,8 +99,11 @@ export function findRecentDuplicateMomentPost(
 }
 
 /** 新增一条朋友圈；角色帖命中内容去重时丢弃并返回 null。 */
-export function addMomentPost(post: Omit<MomentPost, "id" | "likes" | "createdAt">): MomentPost | null {
-    const duplicate = findRecentDuplicateMomentPost(post);
+export function addMomentPost(
+    post: Omit<MomentPost, "id" | "likes" | "createdAt">,
+    options?: { allowDuplicateContent?: boolean },
+): MomentPost | null {
+    const duplicate = options?.allowDuplicateContent ? null : findRecentDuplicateMomentPost(post);
     if (duplicate) {
         console.warn(`[MomentsStorage] SKIP duplicate moment post from ${post.authorId} (existing ${duplicate.id})`);
         return null;

@@ -7,6 +7,7 @@ import {
     DEFAULT_IMAGE_GENERATION_SETTINGS,
     DEFAULT_NOVELAI_PRESET,
     loadImageGenerationSettings,
+    resolveUserIdentity,
     saveImageGenerationSettings,
 } from "@/lib/settings-storage";
 import { loadCharacters } from "@/lib/character-storage";
@@ -112,8 +113,11 @@ export function ImageGenerationSettings() {
 
     useEffect(() => {
         let cancelled = false;
-        const refs = settings.characterReferences || {};
-        Promise.all(Object.entries(refs).map(async ([characterId, ref]) => {
+        const refs = [
+            ...Object.entries(settings.characterReferences),
+            ...Object.entries(settings.momentUserReferences || {}).map(([id, ref]) => [`user:${id}`, ref] as const),
+        ];
+        Promise.all(refs.map(async ([characterId, ref]) => {
             const dataUrl = ref.assetId ? await getChatImageFromIndexedDB(ref.assetId) : null;
             return [characterId, dataUrl] as const;
         })).then(entries => {
@@ -125,7 +129,7 @@ export function ImageGenerationSettings() {
             setReferencePreviews(next);
         });
         return () => { cancelled = true; };
-    }, [settings.characterReferences]);
+    }, [settings.characterReferences, settings.momentUserReferences]);
 
     useEffect(() => {
         return () => {
@@ -303,26 +307,27 @@ export function ImageGenerationSettings() {
         }
     };
 
-    const uploadReference = async (characterId: string, file: File) => {
-        const assetId = await saveChatImageToIndexedDB(file);
-        persist({
-            ...settings,
-            characterReferences: {
-                ...(settings.characterReferences || {}),
-                [characterId]: { assetId, updatedAt: Date.now() },
-            },
-        });
+    const uploadReference = async (characterId: string, file: File, userReference: boolean) => {
+        const key = userReference ? "momentUserReferences" : "characterReferences";
+        try {
+            if (!file.type.startsWith("image/")) throw new Error("请选择图片文件");
+            const assetId = await saveChatImageToIndexedDB(file);
+            const latest = loadImageGenerationSettings();
+            persist({
+                ...latest,
+                [key]: { ...latest[key], [characterId]: { assetId, updatedAt: Date.now() } },
+            });
+        } catch (error) {
+            setStatus({ success: false, message: error instanceof Error ? error.message : "参考图保存失败" });
+        }
     };
 
-    const removeReference = (characterId: string) => {
-        const nextRefs = { ...(settings.characterReferences || {}) };
+    const removeReference = (characterId: string, userReference: boolean) => {
+        const key = userReference ? "momentUserReferences" : "characterReferences";
+        const latest = loadImageGenerationSettings();
+        const nextRefs = { ...latest[key] };
         delete nextRefs[characterId];
-        persist({ ...settings, characterReferences: nextRefs });
-        setReferencePreviews(prev => {
-            const next = { ...prev };
-            delete next[characterId];
-            return next;
-        });
+        persist({ ...latest, [key]: nextRefs });
     };
 
     return (
@@ -873,50 +878,55 @@ export function ImageGenerationSettings() {
                                 <Camera size={22} />
                                 <span className="menu-desc">暂无角色。</span>
                             </div>
-                        ) : characters.map(character => {
-                            const preview = referencePreviews[character.id];
+                        ) : characters.flatMap(character => [false, true].map(userReference => {
+                            const rowKey = userReference ? `user:${character.id}` : character.id;
+                            const identity = userReference ? resolveUserIdentity(character.id, "chat") : null;
+                            const label = userReference ? `${character.name} · ${identity?.name || "用户人设"}` : character.name;
+                            const avatar = userReference ? identity?.avatarUrl : character.avatar;
+                            const preview = referencePreviews[rowKey];
+                            const hasAsset = (userReference ? settings.momentUserReferences : settings.characterReferences)?.[character.id]?.assetId;
                             return (
-                                <div key={character.id} className="menu-item">
+                                <div key={rowKey} className="menu-item">
                                 <span className="h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-[var(--c-input)]">
                                     {preview ? (
                                         <img src={preview} alt="" className="h-full w-full object-cover" />
-                                    ) : character.avatar ? (
-                                        <img src={character.avatar} alt="" className="h-full w-full object-cover" />
+                                    ) : avatar ? (
+                                        <img src={avatar} alt="" className="h-full w-full object-cover" />
                                     ) : (
                                         <span className="flex h-full w-full items-center justify-center ts-13 font-semibold text-[var(--c-icon)]">
-                                            {character.name.slice(0, 1)}
+                                            {label.slice(0, 1)}
                                         </span>
                                     )}
                                 </span>
                                 <span className="min-w-0 flex flex-1 flex-col">
-                                    <span className="menu-label truncate">{character.name}</span>
-                                    <span className="menu-desc truncate">{preview ? "已上传参考图" : "未上传参考图"}</span>
+                                    <span className="menu-label truncate">{label}</span>
+                                    <span className="menu-desc truncate">{userReference ? "仅用于这个角色的朋友圈 · " : ""}{preview ? "已上传参考图" : "未上传参考图"}</span>
                                 </span>
                                 <span className="menu-right flex gap-2">
                                     <button
                                         type="button"
                                         className="ui-link-btn"
-                                        aria-label={`上传 ${character.name} 的参考图`}
+                                        aria-label={`上传 ${label} 的参考图`}
                                         onClick={() => {
                                             const input = document.createElement("input");
                                             input.type = "file";
                                             input.accept = "image/*";
                                             input.onchange = async () => {
                                                 const file = input.files?.[0];
-                                                if (file) await uploadReference(character.id, file);
+                                                if (file) await uploadReference(character.id, file, userReference);
                                             };
                                             input.click();
                                         }}
                                     >
                                         <Upload size={18} />
                                     </button>
-                                    {preview && (
+                                    {hasAsset && (
                                         <button
                                             type="button"
                                             className="ui-link-btn"
                                             data-variant="danger"
-                                            aria-label={`删除 ${character.name} 的参考图`}
-                                            onClick={() => removeReference(character.id)}
+                                            aria-label={`删除 ${label} 的参考图`}
+                                            onClick={() => removeReference(character.id, userReference)}
                                         >
                                             <Trash2 size={18} />
                                         </button>
@@ -924,7 +934,7 @@ export function ImageGenerationSettings() {
                                 </span>
                                 </div>
                             );
-                        })}
+                        }))}
                     </div>
                 </div>
             )}

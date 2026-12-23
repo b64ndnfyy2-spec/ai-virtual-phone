@@ -2,7 +2,8 @@ import { saveChatImageToIndexedDB } from "./chat-asset-storage";
 import { syncChatGeneratedImagePromptText, updateChatMessage, type ChatMessage } from "./chat-storage";
 import { generatedImageFilename, generateImageFromConfiguredApi } from "./image-generation-service";
 import { updateMomentPost } from "./moments-storage";
-import type { MomentPost } from "./moments-types";
+import { finishMomentPhotoJob, startMomentPhotoJob } from "./moments-photo";
+import type { MomentPhotoReference, MomentPost } from "./moments-types";
 
 function errorToMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -135,51 +136,63 @@ export async function retryMomentGeneratedPhoto(
     post: MomentPost,
     nextDescription?: string,
     useReferenceImage?: boolean,
-): Promise<MomentPost> {
+    photoReference: MomentPhotoReference | null = post.photoReference ?? null,
+): Promise<MomentPost | undefined> {
     const description = (nextDescription ?? post.photoDescription)?.trim();
     if (!description) throw new Error("缺少图片描述，无法重新生成");
 
-    const effectiveUseReference = useReferenceImage !== undefined
-        ? useReferenceImage
-        : (post.photoUseReferenceImage === true);
-
-    // 同聊天：重试先置 pending 并广播，卡片立刻显示"图片生成中…"；成功/失败都会再写状态。
-    updateMomentPost(post.id, {
+    const effectiveUseReference = !photoReference && (useReferenceImage ?? post.photoUseReferenceImage) === true;
+    const job = startMomentPhotoJob(post.id);
+    const photoFields = {
         photoDescription: description,
         photoUseReferenceImage: effectiveUseReference,
+        photoReference: photoReference ?? undefined,
+    };
+    const pending = updateMomentPost(post.id, {
+        ...photoFields,
         photoGenerationStatus: "pending",
         photoGenerationError: undefined,
     });
+    if (!pending) {
+        finishMomentPhotoJob(post.id, job);
+        throw new Error("原朋友圈不存在，无法替换图片");
+    }
     dispatchMomentsUpdated();
 
+    let assetId: string;
+    let prompt: string;
     try {
         const generated = await generateImageFromConfiguredApi({
             description,
             characterId: post.authorType === "character" ? post.authorId : undefined,
             useReferenceImage: effectiveUseReference,
+            momentPhotoReference: photoReference ?? undefined,
         });
         if (!generated) throw new Error("生图配置未启用或不完整");
-
-        const assetId = await saveChatImageToIndexedDB(generated.blob);
-        const updated = updateMomentPost(post.id, {
-            photoUrl: `asset://${assetId}`,
-            photoDescription: description,
-            photoUseReferenceImage: effectiveUseReference,
-            photoGenerationStatus: "generated",
-            photoGenerationPrompt: generated.prompt,
-            photoGenerationError: undefined,
-        });
-        if (!updated) throw new Error("原朋友圈不存在，无法替换图片");
-        dispatchMomentsUpdated();
-        return updated;
+        assetId = await saveChatImageToIndexedDB(generated.blob);
+        prompt = generated.prompt;
     } catch (error) {
-        updateMomentPost(post.id, {
-            photoDescription: description,
-            photoUseReferenceImage: effectiveUseReference,
+        if (!finishMomentPhotoJob(post.id, job)) return;
+        const failed = updateMomentPost(post.id, {
+            ...photoFields,
             photoGenerationStatus: "failed",
             photoGenerationError: errorToMessage(error),
         });
+        if (!failed) return;
         dispatchMomentsUpdated();
         throw error;
     }
+
+    if (!finishMomentPhotoJob(post.id, job)) return;
+    const updated = updateMomentPost(post.id, {
+        ...photoFields,
+        photoUrl: `asset://${assetId}`,
+        photoGenerationStatus: "generated",
+        photoGenerationPrompt: prompt,
+        photoGenerationError: undefined,
+        photoCompressedAt: undefined,
+        photoCleanedAt: undefined,
+    });
+    if (updated) dispatchMomentsUpdated();
+    return updated ?? undefined;
 }
